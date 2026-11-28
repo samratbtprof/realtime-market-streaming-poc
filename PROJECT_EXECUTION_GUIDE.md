@@ -103,14 +103,39 @@ The existing System Telemetry dashboard and its Temperature and CPU Usage panels
 Python version and installed dependencies: Pending verification.
 
 ### Milestone 4 — Kraken WebSocket Connectivity
-- Kraken public WebSocket v2 connection successful.
-- BTC/USD and ETH/USD subscriptions acknowledged.
-- Initial snapshots received for both pairs.
-- Live trade updates received.
-- Heartbeat messages observed.
-- No API key or trading account required.
-- Test script: collectors/connection_test.py.
-- Result: Successful.
+- 
+### Milestone 4 — Kraken WebSocket Connectivity and Continuous Collector
+
+**Status: Completed — connectivity and live trade reception verified.**
+
+- Connected to the Kraken public WebSocket API v2.
+- Successfully subscribed to the `trade` channel for BTC/USD and ETH/USD.
+- Received successful subscription acknowledgements.
+- Received initial trade snapshots.
+- Implemented `collectors/market_stream.py` for continuous asynchronous trade collection.
+- Verified live trade update messages in `streamout.txt`.
+- Parsed and logged trade fields: symbol, side, price, quantity, timestamp and trade ID.
+- Implemented automatic reconnection with exponential backoff (1–30 seconds). Reconnection behaviour is implemented but not yet independently tested.
+- Verified terminal and file output capture.
+
+**Output capture commands**
+
+PowerShell:
+```powershell
+python collectors/market_stream.py 2>&1 | Tee-Object -FilePath streamout.txt
+```
+
+CMD:
+```cmd
+python collectors\market_stream.py 2>&1 | powershell -NoProfile -Command "$input | Tee-Object -FilePath streamout.txt"
+```
+
+**Not yet completed**
+- TimescaleDB connection from Python.
+- Database table and hypertable creation.
+- Persisting incoming market trades.
+- Grafana market-data dashboard.
+
 
 ## 7. Planned Work
 
