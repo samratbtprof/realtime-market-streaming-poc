@@ -23,3 +23,4 @@ logs/
 Thumbs.db
 
 streamout.txt
+streamout*.txt
