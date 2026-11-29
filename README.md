@@ -4,13 +4,13 @@ A Python-based proof of concept for collecting live cryptocurrency market trade 
 
 This project is intended for **personal learning and technical experimentation** with real-time data streaming, time-series databases, and analytics.
 
-## Project Overview
+## 1. Project Overview
 
 The application connects to the Kraken WebSocket API, subscribes to live trade updates for selected trading pairs, and stores incoming trade records in a TimescaleDB database.
 
-Grafana dashboard development is planned for Version 1, Phase 2.
+Grafana dashboard development for Version 1, Phase 2 has been completed.
 
-## Architecture
+## 2. Architecture
 
 ```text
 Kraken WebSocket API
@@ -28,7 +28,7 @@ TimescaleDB (PostgreSQL)
 Grafana Dashboard (Version 1 - Phase 2)
 ```
 
-## Technology Stack
+## 3. Technology Stack
 
 - **Python** – market data collection and processing
 - **Kraken WebSocket API v2** – live market trade data
@@ -36,9 +36,9 @@ Grafana Dashboard (Version 1 - Phase 2)
 - **TimescaleDB** – time-series data storage
 - **Psycopg 3** – Python database connectivity
 - **Docker** – database and supporting services
-- **Grafana** – planned market-data visualisation
+- **Grafana** – market-data visualisation
 
-## Current Implementation
+## 4. Current Implementation
 
 ### Completed — Version 1, Phase 1
 
@@ -52,22 +52,96 @@ Grafana Dashboard (Version 1 - Phase 2)
 - Verified that live trade records are stored in TimescaleDB.
 - Added project execution and technical documentation.
 
-### Planned — Version 1, Phase 2
+### Milestone 9 — Grafana Market-Data Dashboard
 
-- Connect Grafana to TimescaleDB.
-- Build a market-data dashboard.
-- Visualise latest prices, trade volumes, buy/sell activity, and trade frequency.
+**Status: Completed and verified.**
 
-## Future Roadmap
+Configured Grafana to visualise live market trades stored in TimescaleDB.
+
+**Dashboard details**
+
+- Dashboard name: `Kraken Market Data Dashboard`
+- Data source: `TimescaleDB` (PostgreSQL)
+- Grafana URL: `http://localhost:3000`
+- Dashboard time range used during verification: Last 15 minutes
+- Automatic refresh interval: 5 seconds
+
+**Six completed dashboard panels**
+
+| No. | Panel | Visualisation |
+|---|---|---|
+| 1 | Latest Market Price | Stat |
+| 2 | Trade Volume Over Time | Time series |
+| 3 | Buy vs Sell Volume | Time series |
+| 4 | Trade Frequency | Time series |
+| 5 | Latest Trades | Table |
+| 6 | Data Ingestion Delay | Time series |
+
+**Verification performed**
+
+- Verified Grafana connectivity to TimescaleDB.
+- Executed and verified the SQL queries used by all six panels.
+- Confirmed BTC/USD and ETH/USD market data are displayed.
+- Observed dashboard panels updating as new trades arrived.
+- Enabled automatic refresh at 5-second intervals and verified that it works.
+- Ran the integrated collector continuously and verified database persistence.
+- Stopped the collector using Ctrl+C; the terminal returned to the command prompt.
+- Executed a final database query to verify persisted trade records.
+
+**Final database verification — 29 November 2026**
+
+| Symbol | Total stored trades | Latest received timestamp (UTC) |
+|---|---:|---|
+| BTC/USD | 1,144 | 2026-11-29 06:10:59.820272 |
+| ETH/USD | 395 | 2026-11-29 06:10:46.876637 |
+| **Total** | **1,539** | |
+
+These counts represent the records present in the table at final verification, including earlier collection sessions.
+
+**Dashboard screenshot**
+
+![Kraken Market Data Dashboard](docs/images/market-data-dashboard.png)
+
+Screenshot file: `docs/images/market-data-dashboard.png`
+
+**Outcome:** Version 1 dashboard implementation and live-data verification completed.
+
+## 5. Project Version Roadmap
+
+The project is being developed in two versions within the same GitHub repository. RabbitMQ integration remains a separate POC.
+
+### Version 1 — Foundation
+
+**Status: Development completed; final Git review, commit, push and release tagging pending.**
+
+- Phase 1 — Kraken WebSocket market-data collection and TimescaleDB persistence.
+- Phase 2 — Grafana market-data dashboard with six panels and automatic refresh.
+
+Version 1 delivers the complete initial market-data streaming and visualisation POC.
+
+Planned release tag: `v1.0.0`
 
 ### Version 2 — Engineering Improvements
 
-- Asynchronous database operations.
-- Batch database inserts.
-- Database connection recovery.
-- Improved duplicate-insertion reporting.
-- Resilience, recovery, and data-integrity testing.
-- Throughput benchmarking and performance optimisation.
+**Status: Planned — not yet implemented.**
+
+- Phase 3 — Asynchronous and batch database operations.
+- Phase 4 — Resilience, recovery and data-integrity testing.
+- Phase 5 — Throughput benchmarking and performance optimisation.
+
+A separate `VERSION_2_EXECUTION_GUIDE.md` will document Version 2 implementation, commands, decisions and verification results.
+
+Planned release tag: `v2.0.0`
+
+### Separate POC — RabbitMQ Integration
+
+**Status: Planned — independent project.**
+
+Evaluate broker-based market-data ingestion:
+
+Kraken WebSocket → RabbitMQ → Python Consumer → TimescaleDB → Grafana
+
+This work will be maintained in a separate repository with its own `PROJECT_EXECUTION_GUIDE.md`. It is not part of Version 1 or Version 2.
 
 ## Prerequisites
 
