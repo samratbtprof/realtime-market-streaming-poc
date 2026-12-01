@@ -4,6 +4,8 @@ import logging
 import psycopg
 
 from .retry_handler import RetryHandler
+from .workers.batch_worker import BatchWorker
+
 
 # Configure logging for the batch writer.
 logger = logging.getLogger("batch_writer")
@@ -17,8 +19,10 @@ class BatchWriter:
     A batch is flushed when:
     1. The configured batch size is reached.
     2. The configured flush interval expires.
-    """
 
+    BatchWorker manages the background task lifecycle, while
+    BatchWriter remains responsible for batch processing.
+    """
 
     def __init__(
         self,
@@ -52,9 +56,42 @@ class BatchWriter:
 
         self.batch = []
 
-        # Signal used to request a graceful shutdown of the worker.
+        # Signal used to request graceful shutdown of the processing loop.
         self.stop_event = asyncio.Event()
 
+        # BatchWorker owns and supervises the background asyncio task.
+        self.worker = BatchWorker(name="BatchWriter")
+
+    def start(self):
+        """
+        Start the batch-processing worker.
+
+        BatchWorker creates and owns the asyncio task. BatchWriter
+        supplies the run() coroutine that performs the actual work.
+        """
+
+        self.worker.start(self.run)
+
+    async def wait(self):
+        """
+        Wait for the background worker to complete.
+
+        Any exception raised by the worker is propagated to the caller.
+        """
+
+        await self.worker.wait()
+
+    @property
+    def worker_state(self):
+        """Expose the worker lifecycle state to the owning component."""
+
+        return self.worker.state
+
+    @property
+    def is_running(self):
+        """Indicate whether the background worker task is active."""
+
+        return self.worker.is_running
 
     async def run(self):
         """
@@ -124,12 +161,17 @@ class BatchWriter:
 
         The run() method will process remaining queued trades
         and flush the final partial batch before exiting.
+
+        This method does not cancel the background task.
         """
 
         logger.info("Batch writer shutdown requested")
 
+        # Signal the processing loop to finish.
         self.stop_event.set()
 
+        # Update the supervised worker's lifecycle state.
+        self.worker.request_stop()
 
     async def write_batch(self):
         """
@@ -140,7 +182,6 @@ class BatchWriter:
         """
 
         return await self.db.insert_trades(self.batch)
-
 
     async def flush(self):
         """Write the accumulated trades to the database with retry protection."""

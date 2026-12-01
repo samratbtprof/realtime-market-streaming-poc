@@ -4,7 +4,7 @@
 **Version:** 2.0
 **Started:** 30 November 2026
 **Git branch:** `version-2`
-**Status:** Phase 3 completed and verified. Phase 4 Steps 1 and 2 implemented and verified; further worker-lifecycle and fault-recovery work remains. Phase 5 benchmarking and V1/V2 comparison completed; further performance optimisation remains pending.
+**Status:** Phase 3 completed and verified. Phase 4 Steps 1, 2 and 3 implemented and verified. Phase 4 Step 4 and any remaining fault-recovery work are pending. Phase 5 benchmarking and V1/V2 comparison completed; further performance optimisation remains pending.
 
 ---
 
@@ -54,7 +54,7 @@ The existing Version 1 directories and files will be preserved.
 
 Version 2 will use the following structure:
 
-```
+```text
 version_2/
 ├── collectors/
 ├── database/
@@ -180,9 +180,7 @@ Improving insertion-result reporting is a potential follow-up enhancement.
 
 ### Phase 4 — Resilience, Recovery and Data Integrity
 
-**Planned — resilience and recovery fault-testing remain to be implemented. Basic graceful shutdown and WebSocket reconnect behaviour have already been implemented and observed during Phase 3 integration testing.**
-
-**Status: In Progress — Steps 1 and 2 have been implemented and verified. Remaining work includes worker-lifecycle resilience after retry exhaustion, graceful shutdown during database unavailability, and additional fault-recovery testing. Basic graceful shutdown and WebSocket reconnect behaviour were already implemented and observed during Phase 3 integration testing.**
+**Status: In Progress — Steps 1, 2 and 3 implemented and verified.**
 
 Completed:
 - Implemented database connection recovery after database-side interruptions.
@@ -190,13 +188,18 @@ Completed:
 - Verified data integrity following a recovered batch insertion.
 - Implemented configurable retry/backoff handling for transient batch-write failures.
 - Verified that a pending batch is retained after retry exhaustion.
-- Tested retry exhaustion and confirmed that non-retryable exceptions are not retried.
+- Implemented BatchWorker lifecycle management and integrated it with BatchWriter.
+- Implemented collector-level worker-failure monitoring.
+- Verified graceful worker shutdown, pending queue processing and final batch flushing.
+- Verified database cleanup when worker shutdown raises an exception.
+- Corrected monitor cancellation handling so cancellation of the collector's monitor does not propagate to the actual BatchWriter worker.
+- Completed the expanded Version 2 automated test suite: 23 passed.
 
 Remaining objectives:
-- Improve batch-writer worker lifecycle so the background worker can recover or shut down in a controlled manner after retry exhaustion.
-- Verify graceful shutdown when the database is temporarily unavailable.
+- Verify graceful shutdown when the database remains unavailable.
+- Evaluate whether durable pending-batch recovery is required.
 - Improve duplicate-insertion reporting where useful.
-- Extend collector stability tests beyond the observed WebSocket reconnect scenario.
+- Extend fault-recovery testing to additional failure scenarios.
 
 
 ### Step 1: Database Connection Recovery
@@ -303,7 +306,6 @@ Result: PASSED.
 - The current retry mechanism allows one retry after the initial attempt.
 - It handles `OperationalError` and `InterfaceError`; it does not retry arbitrary SQL or data errors.
 - The retry is performed using a fresh database connection.
-- On a detected connection failure, the existing connection reference is discarded. The next attempt establishes a new connection before retrying the batch.
 - The unique constraint and `ON CONFLICT DO NOTHING` provide duplicate protection.
 - This test verifies recovery from backend termination, not every possible network failure.
 - If both attempts fail, the exception propagates to the calling application.
@@ -319,120 +321,226 @@ Completed and verified:
 - Duplicate-safe persistence of the recovered trade.
 
 Remaining:
-- Batch-writer worker lifecycle and controlled recovery after retry exhaustion.
+- Transient database failure handling.
+- Batch writer retry and worker survival.
 - Graceful shutdown during database unavailability.
 - Additional data-integrity and recovery tests.
 
 
 ### Step 2: BatchWriter Retry Resilience
 
-**Date:** 1 December 2026
-**Status: Implemented and verified — 9/9 tests passed across the complete Version 2 test suite.**
+**Status: Implemented and verified**
 
 #### 1. Objective
 
-Add controlled retry and backoff handling around asynchronous batch database writes so that transient database failures do not immediately discard the pending batch.
-
-The retry mechanism must:
-- Retry only configured exception types.
-- Use a bounded number of attempts and exponential backoff.
-- Clear the pending batch only after a successful database write.
-- Preserve and report the batch if all retry attempts fail.
+Ensure that transient database write failures do not immediately terminate the batch-processing worker, and that a batch is not discarded when database retries are exhausted.
 
 #### 2. Implementation
 
-Files created or modified:
-
+Files:
 - `version_2/database/retry_handler.py`
 - `version_2/database/batch_writer.py`
 
-`RetryHandler` is a reusable asynchronous utility. It accepts an asynchronous operation callable and does not depend directly on the database writer.
+Implemented a reusable retry handler with configurable retry attempts and exponential backoff.
 
-Configured retry policy used by `BatchWriter`:
+The BatchWriter invokes the retry handler when flushing a batch. The batch is cleared only after the database write succeeds. If retry attempts are exhausted, the exception is propagated and the batch remains in memory for failure handling.
 
-| Setting | Value |
-|---|---:|
-| Maximum attempts (including the initial attempt) | 5 |
-| Initial delay | 1 second |
-| Exponential backoff delays | 1, 2, 4, 8 seconds |
-| Maximum delay cap | 10 seconds |
-| Retryable database exception types | `psycopg.OperationalError`, `psycopg.InterfaceError` |
+#### 3. Verified behaviour
 
-`RetryHandler` supports a configurable `retry_exceptions` argument. This allows callers to restrict retries to known transient failures rather than retrying every exception. The generic handler retains `(Exception,)` as its default; `BatchWriter` supplies the narrower Psycopg exception tuple.
+- A database write that succeeds immediately completes normally.
+- A transient write failure can be retried and subsequently succeed.
+- A non-retryable exception is propagated without repeated attempts.
+- Retry exhaustion propagates the final failure.
+- The failed batch remains available in the BatchWriter rather than being cleared.
 
-`BatchWriter` now:
-- Wraps the database `insert_trades()` operation with `RetryHandler`.
-- Keeps the retry scope limited to the database write operation.
-- Logs retry attempts and retry exhaustion.
-- Clears `self.batch` only after a successful insert.
-- Re-raises the exception after retry exhaustion, leaving the pending batch intact in memory.
+#### 4. Retry configuration and interaction
 
-#### 3. Tests added
+The BatchWriter retry policy is configured with:
+- Maximum attempts: 5
+- Initial delay: 1 second
+- Maximum delay: 10 seconds
+- Retryable database exceptions: `psycopg.OperationalError` and `psycopg.InterfaceError`
 
-Files:
+`AsyncDatabaseWriter.insert_trades()` independently performs up to two insertion attempts for connection-related failures. Therefore, the BatchWriter retry policy can invoke an operation that itself performs an internal retry. This layered behaviour is documented for later retry-policy tuning.
 
-- `version_2/tests/test_retry_handler.py`
+#### 5. Verification
+
+The BatchWriter and RetryHandler tests are included in the expanded Version 2 suite.
+
+Verified scenarios include:
+- Batch-size-triggered flush.
+- Time-based flush.
+- Graceful shutdown and final flush.
+- Recovery after a transient write failure.
+- Retention of a batch after retry exhaustion.
+- Worker failure after retry exhaustion.
+- Retry exhaustion and non-retryable exception handling.
+
+The full suite result after Phase 4 Step 3 changes is recorded in Step 3 below.
+
+#### 6. Limitations
+
+- Retaining a batch in memory does not provide durable recovery if the application process crashes.
+- A failed worker is not automatically restarted.
+- Graceful shutdown during a prolonged database outage remains to be verified.
+
+
+### Step 3: Worker Lifecycle and Collector Fault Handling
+
+**Date:** 1 December 2026
+**Status:** Implemented and verified — complete Version 2 automated test suite: 23 passed.
+
+#### 1. Objective
+
+Introduce explicit lifecycle management for the background batch worker and ensure that failures in the database-writing worker are detected and propagated by the market-data collector. The collector must not continue receiving market data while its persistence worker has silently stopped.
+
+#### 2. BatchWorker implementation
+
+File: `version_2/database/workers/batch_worker.py`
+
+Implemented a dedicated `BatchWorker` to own and supervise the asynchronous worker task.
+
+Lifecycle states:
+
+| State | Meaning |
+|---|---|
+| `CREATED` | Worker has not been started |
+| `RUNNING` | Worker task is active |
+| `STOPPING` | Graceful shutdown has been requested |
+| `STOPPED` | Worker completed or was intentionally stopped |
+| `FAILED` | Worker terminated because of an exception or unexpected cancellation |
+
+Implemented capabilities:
+- Start the worker using a coroutine factory.
+- Prevent starting the same worker more than once.
+- Request graceful stop.
+- Await worker completion and propagate the original worker exception.
+- Distinguish intentional cancellation from unexpected cancellation.
+- Expose the supervised task and running status for lifecycle coordination.
+- Close unscheduled work and wrapper coroutines if task creation fails, avoiding unawaited-coroutine warnings.
+
+The worker does not automatically restart after failure. Restart policy remains a separate design decision rather than being hidden inside the lifecycle component.
+
+#### 3. BatchWriter integration
+
+File: `version_2/database/batch_writer.py`
+
+Integrated `BatchWorker` into `BatchWriter` while keeping responsibilities separated:
+- `BatchWorker` owns and supervises the asyncio task and lifecycle state.
+- `BatchWriter` owns the queue, in-memory batch, flush logic and retry invocation.
+- `BatchWriter.start()` starts the worker using its `run()` coroutine.
+- `BatchWriter.stop()` requests shutdown and signals the worker to drain pending work.
+- `BatchWriter.wait()` waits for the worker and propagates failure.
+- Worker state and running status are exposed through read-only properties.
+
+The worker flushes when the configured batch size is reached or the flush interval expires. During graceful shutdown it processes queued trades, flushes the final partial batch and exits.
+
+#### 4. Collector supervision and failure propagation
+
+File: `version_2/collectors/market_stream_db_async.py`
+
+The collector now monitors the BatchWriter worker while the WebSocket stream is active.
+
+Implemented behaviour:
+- Starts the batch writer and creates a monitoring task that awaits `batch_writer.wait()`.
+- Checks worker health before reconnecting, during WebSocket receive and during reconnect backoff.
+- Uses `raise_if_worker_stopped()` to propagate the original worker exception or report unexpected normal termination.
+- Waits for either a WebSocket receive operation or worker-monitor completion. This allows worker failure to be detected even while the WebSocket is idle.
+- Cleans up the receive task and monitoring task when the collector exits.
+- Uses a shielded monitoring coroutine (`asyncio.shield()`) so cancelling the collector's monitor does not propagate cancellation to the actual BatchWriter worker.
+
+#### 5. Monitor cancellation correction
+
+During review, a lifecycle issue was identified in the original monitor cleanup.
+
+The monitor task awaited `batch_writer.wait()`, which in turn awaited the actual worker task. Cancelling the monitor could therefore propagate cancellation through the await chain and cancel the BatchWriter worker. That would interfere with the intended graceful shutdown sequence.
+
+Correction:
+- Added `_wait_for_batch_writer()` as a separate monitoring coroutine.
+- Wrapped the awaited `batch_writer.wait()` call with `asyncio.shield()`.
+- Retained cancellation and gathering of the monitor task during collector cleanup.
+- The shield ensures that cancellation of the monitor does not cancel the underlying worker. `close()` remains responsible for requesting and awaiting the worker's graceful shutdown.
+
+This separates monitor-task cleanup from the actual worker lifecycle.
+
+#### 6. Graceful shutdown and cleanup
+
+The intended shutdown sequence is:
+1. The collector exits its stream loop.
+2. The monitoring task is cancelled and gathered. Its cancellation is shielded from the actual worker.
+3. `close()` requests BatchWriter shutdown.
+4. The worker drains queued trades and flushes the remaining batch.
+5. The collector awaits worker completion and propagates any worker failure.
+6. The database connection is closed in the collector cleanup path, including when worker shutdown raises an exception.
+
+The worker may remain asleep until the configured flush interval when waiting on an empty queue; shutdown is therefore not guaranteed to wake it immediately.
+
+#### 7. Automated tests
+
+Added or extended tests in:
+- `version_2/tests/test_batch_worker.py`
 - `version_2/tests/test_batch_writer.py`
+- `version_2/tests/test_market_stream_collector.py`
+- `version_2/tests/test_retry_handler.py`
 
-Retry-handler tests:
+BatchWorker tests cover initial state, successful completion, exception propagation, graceful stop, intentional and unexpected cancellation, duplicate start prevention, and waiting before start.
 
-1. Operation succeeds on the first attempt.
-2. Operation succeeds after one or more retries.
-3. Retry attempts are exhausted and the final exception is propagated.
-4. A non-retryable exception is not retried.
+BatchWriter tests cover batch-size flush, time-based flush, graceful shutdown, recovery after transient failure, retention after retry exhaustion, and worker failure after retry exhaustion.
 
-Batch-writer tests:
+Collector tests cover worker exception propagation, unexpected normal worker termination, detection of worker failure while WebSocket receive is idle, graceful shutdown ordering, and database closure when worker shutdown fails.
 
-1. Batch-size-triggered flush.
-2. Time-based flush.
-3. Graceful shutdown and final flush.
-4. Recovery after a transient database write failure.
-5. Pending batch remains intact after retry exhaustion.
+RetryHandler tests cover immediate success, success after retries, retry exhaustion, and non-retryable exceptions.
 
-#### 4. Compilation and test commands
+#### 8. Verification commands
 
 Run from the repository root in PowerShell:
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile version_2\database\retry_handler.py version_2\database\batch_writer.py
-.\.venv\Scripts\python.exe -m pytest version_2\tests\test_retry_handler.py -v --tb=short
-.\.venv\Scripts\python.exe -m pytest version_2\tests\test_batch_writer.py -v --tb=short
-.\.venv\Scripts\python.exe -m pytest version_2\tests -v --tb=short
+.\.venv\Scripts\python.exe -m py_compile version_2/collectors/market_stream_db_async.py version_2/database/workers/batch_worker.py version_2/database/batch_writer.py
+.\.venv\Scripts\python.exe -m pytest version_2/tests/test_batch_worker.py -v
+.\.venv\Scripts\python.exe -m pytest version_2/tests/test_market_stream_collector.py -v
+.\.venv\Scripts\python.exe -m pytest version_2/tests/ -v
 ```
 
-#### 5. Actual verification results — 1 December 2026
+Actual verification result — 1 December 2026:
+- Python compilation completed successfully.
+- Focused BatchWorker suite: 8 passed.
+- Focused MarketStreamCollector suite: 5 passed.
+- Full Version 2 test suite collected 23 tests.
+- BatchWorker: 8 passed.
+- BatchWriter: 6 passed.
+- MarketStreamCollector: 5 passed.
+- RetryHandler: 4 passed.
+- Overall result: **23 passed, 0 failed**.
 
-- Python compilation of `retry_handler.py` and `batch_writer.py`: successful.
-- RetryHandler tests: 4 passed.
-- BatchWriter tests: 5 passed.
-- Complete Version 2 test suite: 9 passed; 0 failures.
+The tests use controlled mocks for database and WebSocket failure scenarios where appropriate. They verify the relevant application behaviour but do not constitute a live end-to-end test of every prolonged database-outage scenario.
 
-The complete suite covered batch-size flushing, time-based flushing, graceful shutdown, recovery after a transient database failure, batch retention after retry exhaustion, first-attempt success, success after retries, retry exhaustion, and non-retryable exception filtering.
+#### 9. Technical observations and limitations
 
-#### 6. Technical observations and limitations
+- Automatic worker restart is not implemented.
+- A batch is retained in memory after retry exhaustion, but it is not durably persisted across an application crash.
+- `queue.task_done()` is called when a trade is moved into the in-memory batch, not after database persistence. Consequently, `queue.join()` alone is not proof that all trades have been committed to the database.
+- When the worker is blocked waiting for queue input, shutdown may take up to the configured flush interval to be observed.
+- `AsyncDatabaseWriter.insert_trades()` performs its own two-attempt connection retry, while the BatchWriter RetryHandler can retry the batch operation up to five times. In a persistent connection-failure scenario, this layering can result in multiple underlying connection attempts; this should be considered when tuning retry policy.
+- Graceful shutdown during a prolonged database outage remains to be tested against the actual database environment.
+- The collector monitor is protected with `asyncio.shield()` so monitor cancellation does not cancel the worker. This correction is covered by the updated collector test suite, but a prolonged live database-outage shutdown test is still pending.
 
-- The five configured attempts include the initial database write attempt.
-- Only `psycopg.OperationalError` and `psycopg.InterfaceError` are retried by the current `BatchWriter` configuration.
-- The batch is cleared only after the database write succeeds.
-- When all attempts fail, the batch remains in the writer's in-memory `self.batch` collection and the exception is propagated.
-- The exception propagates out of the worker's `run()` method; the worker therefore terminates after retry exhaustion in the current implementation.
-- Retaining the batch in memory protects it from being cleared by the failed flush, but does not provide durable recovery if the process exits or crashes.
-- Automatic worker restart, durable pending-batch storage, and graceful shutdown while the database remains unavailable have not been implemented or verified by this step.
-
-#### 7. Phase 4 progress
+#### 10. Phase 4 progress
 
 Completed and verified:
-- Database connection recovery after PostgreSQL backend termination (Step 1).
-- Configurable asynchronous retry/backoff handling for batch writes (Step 2).
-- Recovery from a transient batch-write failure.
-- Batch retention after retry exhaustion.
-- Retry filtering for non-retryable exceptions.
-- Complete Version 2 test suite: 9 passed.
+- Database connection recovery after PostgreSQL backend termination.
+- BatchWriter retry resilience and retention of failed batches in memory.
+- BatchWorker lifecycle management and task supervision.
+- BatchWriter integration and graceful queue/batch draining.
+- Collector monitoring and propagation of worker failures.
+- Detection of worker failure while WebSocket receive is idle.
+- Shielded monitor cancellation and collector cleanup.
+- Full automated test suite: 23 passed.
 
 Remaining:
-- Worker lifecycle and controlled recovery after retry exhaustion.
-- Graceful shutdown when the database is unavailable.
-- Further data-integrity and collector fault-recovery testing.
+- Verify graceful shutdown when the database remains unavailable.
+- Decide whether durable pending-batch recovery is required.
+- Extend fault-recovery and data-integrity testing as needed.
 
 
 ### Phase 5 — Throughput Benchmarking and Optimisation
@@ -487,10 +595,10 @@ Design principles:
 | 30-Nov-2026 | Version 2 live collector integration | Kraken trades persisted to `telemetry`; reconnect and graceful shutdown observed |
 | 30-Nov-2026 | Version 2 three-run benchmark | 1,000 records per run; average 747.24 records/sec |
 | 30-Nov-2026 | Version 2 benchmark persistence check | `BENCHMARK/V2`: 3,200 rows and 3,200 distinct trade IDs |
-| 01-Dec-2026 | Async database connection lifecycle test extended | 3 tests passed: initial connection, connection reuse and reconnection after closure
-| 01-Dec-2026 | PostgreSQL backend termination and automatic recovery tested | First insertion attempt failed; reconnection and retry succeeded
-| 01-Dec-2026 | Recovered batch data integrity verified | Exactly one recovered record persisted |
-| 01-Dec-2026 | BatchWriter retry resilience implemented and verified | Full V2 test suite: 9 passed; transient retry succeeds and exhausted retry retains the batch |
+| 01-Dec-2026 | Database connection recovery after PostgreSQL backend termination | Reconnection and retry successful; exactly one record persisted |
+| 01-Dec-2026 | BatchWriter retry resilience | Transient failure recovery and batch retention after retry exhaustion verified |
+| 01-Dec-2026 | BatchWorker lifecycle and collector fault handling | BatchWorker integration, collector supervision and graceful shutdown tests; full V2 suite: 23 passed |
+| 01-Dec-2026 | Shielded collector monitor cleanup | Focused collector tests: 5 passed; full V2 suite: 23 passed |
 
 ### Completed
 
@@ -504,6 +612,7 @@ Design principles:
 | 30-Nov-2026 | Created `version_2/benchmarks/` | Completed |
 | 30-Nov-2026 | Created `version_2/utils/` | Completed |
 | 30-Nov-2026 | Agreed source-code separation architecture | Completed |
+| 01-Dec-2026 | Implemented and tested Phase 4 Steps 1–3 | Completed; 23 automated tests passed |
 
 ### Milestone — Version 1 Synchronous Database Benchmark (Initial)
 
@@ -683,9 +792,10 @@ These results are specific to the current local environment and should not be in
 
 ### Pending
 
-- Complete the remaining Phase 4 worker-lifecycle, graceful-shutdown and data-integrity improvements.
+- Complete remaining Phase 4 fault-recovery testing, particularly graceful shutdown during database unavailability.
 - Continue Phase 5 bottleneck analysis and performance optimisation where justified by measurements.
-- Complete final documentation review, Git commit, push and release tagging.
+- Complete final documentation review and Git commit.
+- Push and release tagging when explicitly approved.
 
 ## 7. Implementation and Verification Log
 

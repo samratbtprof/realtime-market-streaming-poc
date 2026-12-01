@@ -52,7 +52,8 @@ async def async_test_batch_size_flush():
         flush_interval=0.5
     )
 
-    worker_task = asyncio.create_task(writer.run())
+   # worker_task = asyncio.create_task(writer.run())
+    writer.start()
 
     # Submit exactly three trades.
     for i in range(3):
@@ -68,7 +69,7 @@ async def async_test_batch_size_flush():
     finally:
         # Stop the worker and wait for clean completion.
         await writer.stop()
-        await worker_task
+        await writer.wait()
 
     assert len(db.inserted_batches) == 1
     assert len(db.inserted_batches[0]) == 3
@@ -92,7 +93,7 @@ async def async_test_time_based_flush():
         flush_interval=0.2
     )
 
-    worker_task = asyncio.create_task(writer.run())
+    writer.start()
 
     # Submit only one trade, below the batch-size threshold.
     await queue.put({"trade_id": 101})
@@ -106,7 +107,7 @@ async def async_test_time_based_flush():
 
     finally:
         await writer.stop()
-        await worker_task
+        await writer.wait()
 
     assert len(db.inserted_batches) == 1
     assert len(db.inserted_batches[0]) == 1
@@ -134,13 +135,13 @@ async def async_test_graceful_shutdown():
     await queue.put({"trade_id": 201})
     await queue.put({"trade_id": 202})
 
-    worker_task = asyncio.create_task(writer.run())
+    writer.start()
 
     # Request shutdown while trades are still pending.
     await writer.stop()
 
     # The worker must finish processing and flush the batch.
-    await asyncio.wait_for(worker_task, timeout=2)
+    await asyncio.wait_for(writer.wait(), timeout=2)
 
     assert len(db.inserted_batches) == 1
     assert len(db.inserted_batches[0]) == 2
@@ -198,7 +199,7 @@ async def async_test_batch_recovery_after_transient_failure():
         flush_interval=5.0
     )
 
-    worker_task = asyncio.create_task(writer.run())
+    writer.start()
 
     try:
         # Submit two trades to trigger an immediate batch flush.
@@ -213,7 +214,7 @@ async def async_test_batch_recovery_after_transient_failure():
 
     finally:
         await writer.stop()
-        await worker_task
+        await writer.wait()
 
     # Verify that the first attempt failed and the second succeeded.
     assert db.attempts == 2
@@ -293,3 +294,75 @@ async def async_test_batch_retained_after_retry_exhaustion():
 
 def test_batch_retained_after_retry_exhaustion():
     run_async(async_test_batch_retained_after_retry_exhaustion())
+
+
+
+async def async_test_worker_failure_after_retry_exhaustion():
+    """
+    Verify that exhausted database retries cause the supervised
+    BatchWorker to fail while retaining the pending batch.
+    """
+
+    class UnavailableDatabaseWriter:
+        def __init__(self):
+            self.attempts = 0
+
+        async def insert_trades(self, trades):
+            self.attempts += 1
+
+            raise psycopg.OperationalError(
+                "Simulated persistent database failure"
+            )
+
+    db = UnavailableDatabaseWriter()
+    queue = asyncio.Queue()
+
+    writer = BatchWriter(
+        db_writer=db,
+        trade_queue=queue,
+        batch_size=2,
+        flush_interval=5.0
+    )
+
+    # Use short retry delays to keep the test execution quick.
+    writer.retry_handler = RetryHandler(
+        max_attempts=5,
+        initial_delay=0.01,
+        max_delay=0.05,
+        retry_exceptions=(
+            psycopg.OperationalError,
+            psycopg.InterfaceError
+        )
+    )
+
+    pending_batch = [
+        {"trade_id": 501},
+        {"trade_id": 502}
+    ]
+
+    # Start the supervised worker.
+    writer.start()
+
+    # Submit enough trades to trigger a database flush.
+    await queue.put(pending_batch[0])
+    await queue.put(pending_batch[1])
+
+    # The worker should propagate the final database failure.
+    with pytest.raises(psycopg.OperationalError):
+        await writer.wait()
+
+    # Verify that all five retry attempts were executed.
+    assert db.attempts == 5
+
+    # Verify that the worker correctly reports failure.
+    assert writer.worker_state.name == "FAILED"
+    assert writer.is_running is False
+
+    # Verify that the failed batch remains available in memory.
+    assert writer.batch == pending_batch
+
+    print("PASS: Worker failure after retry exhaustion")
+
+
+def test_worker_failure_after_retry_exhaustion():
+    run_async(async_test_worker_failure_after_retry_exhaustion())
