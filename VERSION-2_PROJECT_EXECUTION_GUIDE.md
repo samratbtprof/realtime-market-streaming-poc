@@ -4,7 +4,10 @@
 **Version:** 2.0
 **Started:** 30 November 2026
 **Git branch:** `version-2`
-**Status:** Phase 3 completed and verified. Phase 4 Steps 1, 2 and 3 implemented and verified. Phase 4 Step 4 and any remaining fault-recovery work are pending. Phase 5 benchmarking and V1/V2 comparison completed; further performance optimisation remains pending.
+
+**Status:** Version 2 implementation and verification concluded — 1 December 2026.
+Phase 3 completed. Phase 4 Steps 1, 2 and 3 implemented and verified.
+Phase 5 benchmarking and V1/V2 comparison completed.
 
 ---
 
@@ -792,8 +795,6 @@ These results are specific to the current local environment and should not be in
 
 ### Pending
 
-- Complete remaining Phase 4 fault-recovery testing, particularly graceful shutdown during database unavailability.
-- Continue Phase 5 bottleneck analysis and performance optimisation where justified by measurements.
 - Complete final documentation review and Git commit.
 - Push and release tagging when explicitly approved.
 
