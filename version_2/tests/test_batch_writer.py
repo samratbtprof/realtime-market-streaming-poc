@@ -1,5 +1,10 @@
 
 import asyncio
+import psycopg
+
+import pytest
+
+from version_2.database.retry_handler import RetryHandler
 
 from version_2.database.batch_writer import BatchWriter
 from version_2.utils.asyncio_runner import run_async
@@ -153,3 +158,138 @@ def test_time_based_flush():
 
 def test_graceful_shutdown():
     run_async(async_test_graceful_shutdown())
+
+
+async def async_test_batch_recovery_after_transient_failure():
+    """
+    Verify that BatchWriter recovers from a temporary database
+    connection failure and successfully writes the retained batch.
+    """
+
+    class RecoveringDatabaseWriter:
+        def __init__(self):
+            self.attempts = 0
+            self.inserted_batches = []
+
+            self.batch_saved = asyncio.Event()
+
+        async def insert_trades(self, trades):
+            self.attempts += 1
+
+            # Simulate a temporary database connection failure.
+            if self.attempts == 1:
+                raise psycopg.OperationalError(
+                    "Simulated temporary database failure"
+                )
+
+            # The second attempt succeeds.
+            self.inserted_batches.append(list(trades))
+            self.batch_saved.set()
+
+            return len(trades)
+
+    db = RecoveringDatabaseWriter()
+    queue = asyncio.Queue()
+
+    writer = BatchWriter(
+        db_writer=db,
+        trade_queue=queue,
+        batch_size=2,
+        flush_interval=5.0
+    )
+
+    worker_task = asyncio.create_task(writer.run())
+
+    try:
+        # Submit two trades to trigger an immediate batch flush.
+        await queue.put({"trade_id": 301})
+        await queue.put({"trade_id": 302})
+
+        # Wait for the successful database insertion.
+        await asyncio.wait_for(
+            db.batch_saved.wait(),
+            timeout=5
+        )
+
+    finally:
+        await writer.stop()
+        await worker_task
+
+    # Verify that the first attempt failed and the second succeeded.
+    assert db.attempts == 2
+
+    # Verify that the batch was inserted successfully.
+    assert len(db.inserted_batches) == 1
+    assert len(db.inserted_batches[0]) == 2
+
+    # Verify that the successfully written batch was cleared.
+    assert writer.batch == []
+
+    print("PASS: Batch recovery after transient database failure")
+
+
+def test_batch_recovery_after_transient_failure():
+    run_async(async_test_batch_recovery_after_transient_failure())
+
+
+async def async_test_batch_retained_after_retry_exhaustion():
+    """
+    Verify that a batch remains intact when all database
+    retry attempts fail.
+    """
+
+    class UnavailableDatabaseWriter:
+        def __init__(self):
+            self.attempts = 0
+
+        async def insert_trades(self, trades):
+            self.attempts += 1
+
+            raise psycopg.OperationalError(
+                "Simulated persistent database failure"
+            )
+
+    db = UnavailableDatabaseWriter()
+    queue = asyncio.Queue()
+
+    writer = BatchWriter(
+        db_writer=db,
+        trade_queue=queue,
+        batch_size=2,
+        flush_interval=5.0
+    )
+
+    # Use short delays so the test completes quickly.
+    writer.retry_handler = RetryHandler(
+        max_attempts=5,
+        initial_delay=0.01,
+        max_delay=0.05,
+        retry_exceptions=(
+            psycopg.OperationalError,
+            psycopg.InterfaceError
+        )
+    )
+
+    # Simulate a batch waiting to be persisted.
+    pending_batch = [
+        {"trade_id": 401},
+        {"trade_id": 402}
+    ]
+
+    writer.batch = list(pending_batch)
+
+    # All five attempts should fail and propagate the final exception.
+    with pytest.raises(psycopg.OperationalError):
+        await writer.flush()
+
+    # Verify exactly five database attempts occurred.
+    assert db.attempts == 5
+
+    # Verify that no records were removed from the pending batch.
+    assert writer.batch == pending_batch
+
+    print("PASS: Batch retained after retry exhaustion")
+
+
+def test_batch_retained_after_retry_exhaustion():
+    run_async(async_test_batch_retained_after_retry_exhaustion())

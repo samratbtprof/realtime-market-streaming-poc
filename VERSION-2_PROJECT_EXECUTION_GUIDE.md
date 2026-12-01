@@ -1,10 +1,10 @@
 # Version 2 — Execution Guide
 ## Real-Time Market Streaming POC
 
-**Version:** 2.0  
-**Started:** 30 November 2026  
-**Git branch:** `version-2`  
-**Status:** Phase 3 completed and verified. Phase 4 resilience and recovery implementation in progress. Phase 5 benchmarking and V1/V2 comparison completed; further performance optimisation remains pending.
+**Version:** 2.0
+**Started:** 30 November 2026
+**Git branch:** `version-2`
+**Status:** Phase 3 completed and verified. Phase 4 Steps 1 and 2 implemented and verified; further worker-lifecycle and fault-recovery work remains. Phase 5 benchmarking and V1/V2 comparison completed; further performance optimisation remains pending.
 
 ---
 
@@ -182,20 +182,20 @@ Improving insertion-result reporting is a potential follow-up enhancement.
 
 **Planned — resilience and recovery fault-testing remain to be implemented. Basic graceful shutdown and WebSocket reconnect behaviour have already been implemented and observed during Phase 3 integration testing.**
 
-**Status: In Progress — database connection recovery after PostgreSQL backend termination has been implemented and verified. Further resilience, batch retry, graceful shutdown and fault-recovery testing remain. Basic graceful shutdown and WebSocket reconnect behaviour were already implemented and observed during Phase 3 integration testing.**
+**Status: In Progress — Steps 1 and 2 have been implemented and verified. Remaining work includes worker-lifecycle resilience after retry exhaustion, graceful shutdown during database unavailability, and additional fault-recovery testing. Basic graceful shutdown and WebSocket reconnect behaviour were already implemented and observed during Phase 3 integration testing.**
 
 Completed:
 - Implemented database connection recovery after database-side interruptions.
 - Tested interrupted database connections and verified successful recovery.
 - Verified data integrity following a recovered batch insertion.
+- Implemented configurable retry/backoff handling for transient batch-write failures.
+- Verified that a pending batch is retained after retry exhaustion.
+- Tested retry exhaustion and confirmed that non-retryable exceptions are not retried.
 
 Remaining objectives:
-- Handle transient database write failures without losing the pending batch.
-- Define and test retry/backoff behaviour for failed batch writes.
-- Improve duplicate-insertion reporting where useful.
-- Test retry exhaustion when the database remains unavailable.
-- Improve batch writer resilience so the background worker survives temporary database failures.
+- Improve batch-writer worker lifecycle so the background worker can recover or shut down in a controlled manner after retry exhaustion.
 - Verify graceful shutdown when the database is temporarily unavailable.
+- Improve duplicate-insertion reporting where useful.
 - Extend collector stability tests beyond the observed WebSocket reconnect scenario.
 
 
@@ -319,10 +319,120 @@ Completed and verified:
 - Duplicate-safe persistence of the recovered trade.
 
 Remaining:
-- Transient database failure handling.
-- Batch writer retry and worker survival.
+- Batch-writer worker lifecycle and controlled recovery after retry exhaustion.
 - Graceful shutdown during database unavailability.
 - Additional data-integrity and recovery tests.
+
+
+### Step 2: BatchWriter Retry Resilience
+
+**Date:** 1 December 2026
+**Status: Implemented and verified — 9/9 tests passed across the complete Version 2 test suite.**
+
+#### 1. Objective
+
+Add controlled retry and backoff handling around asynchronous batch database writes so that transient database failures do not immediately discard the pending batch.
+
+The retry mechanism must:
+- Retry only configured exception types.
+- Use a bounded number of attempts and exponential backoff.
+- Clear the pending batch only after a successful database write.
+- Preserve and report the batch if all retry attempts fail.
+
+#### 2. Implementation
+
+Files created or modified:
+
+- `version_2/database/retry_handler.py`
+- `version_2/database/batch_writer.py`
+
+`RetryHandler` is a reusable asynchronous utility. It accepts an asynchronous operation callable and does not depend directly on the database writer.
+
+Configured retry policy used by `BatchWriter`:
+
+| Setting | Value |
+|---|---:|
+| Maximum attempts (including the initial attempt) | 5 |
+| Initial delay | 1 second |
+| Exponential backoff delays | 1, 2, 4, 8 seconds |
+| Maximum delay cap | 10 seconds |
+| Retryable database exception types | `psycopg.OperationalError`, `psycopg.InterfaceError` |
+
+`RetryHandler` supports a configurable `retry_exceptions` argument. This allows callers to restrict retries to known transient failures rather than retrying every exception. The generic handler retains `(Exception,)` as its default; `BatchWriter` supplies the narrower Psycopg exception tuple.
+
+`BatchWriter` now:
+- Wraps the database `insert_trades()` operation with `RetryHandler`.
+- Keeps the retry scope limited to the database write operation.
+- Logs retry attempts and retry exhaustion.
+- Clears `self.batch` only after a successful insert.
+- Re-raises the exception after retry exhaustion, leaving the pending batch intact in memory.
+
+#### 3. Tests added
+
+Files:
+
+- `version_2/tests/test_retry_handler.py`
+- `version_2/tests/test_batch_writer.py`
+
+Retry-handler tests:
+
+1. Operation succeeds on the first attempt.
+2. Operation succeeds after one or more retries.
+3. Retry attempts are exhausted and the final exception is propagated.
+4. A non-retryable exception is not retried.
+
+Batch-writer tests:
+
+1. Batch-size-triggered flush.
+2. Time-based flush.
+3. Graceful shutdown and final flush.
+4. Recovery after a transient database write failure.
+5. Pending batch remains intact after retry exhaustion.
+
+#### 4. Compilation and test commands
+
+Run from the repository root in PowerShell:
+
+```powershell
+.\.venv\Scripts\python.exe -m py_compile version_2\database\retry_handler.py version_2\database\batch_writer.py
+.\.venv\Scripts\python.exe -m pytest version_2\tests\test_retry_handler.py -v --tb=short
+.\.venv\Scripts\python.exe -m pytest version_2\tests\test_batch_writer.py -v --tb=short
+.\.venv\Scripts\python.exe -m pytest version_2\tests -v --tb=short
+```
+
+#### 5. Actual verification results — 1 December 2026
+
+- Python compilation of `retry_handler.py` and `batch_writer.py`: successful.
+- RetryHandler tests: 4 passed.
+- BatchWriter tests: 5 passed.
+- Complete Version 2 test suite: 9 passed; 0 failures.
+
+The complete suite covered batch-size flushing, time-based flushing, graceful shutdown, recovery after a transient database failure, batch retention after retry exhaustion, first-attempt success, success after retries, retry exhaustion, and non-retryable exception filtering.
+
+#### 6. Technical observations and limitations
+
+- The five configured attempts include the initial database write attempt.
+- Only `psycopg.OperationalError` and `psycopg.InterfaceError` are retried by the current `BatchWriter` configuration.
+- The batch is cleared only after the database write succeeds.
+- When all attempts fail, the batch remains in the writer's in-memory `self.batch` collection and the exception is propagated.
+- The exception propagates out of the worker's `run()` method; the worker therefore terminates after retry exhaustion in the current implementation.
+- Retaining the batch in memory protects it from being cleared by the failed flush, but does not provide durable recovery if the process exits or crashes.
+- Automatic worker restart, durable pending-batch storage, and graceful shutdown while the database remains unavailable have not been implemented or verified by this step.
+
+#### 7. Phase 4 progress
+
+Completed and verified:
+- Database connection recovery after PostgreSQL backend termination (Step 1).
+- Configurable asynchronous retry/backoff handling for batch writes (Step 2).
+- Recovery from a transient batch-write failure.
+- Batch retention after retry exhaustion.
+- Retry filtering for non-retryable exceptions.
+- Complete Version 2 test suite: 9 passed.
+
+Remaining:
+- Worker lifecycle and controlled recovery after retry exhaustion.
+- Graceful shutdown when the database is unavailable.
+- Further data-integrity and collector fault-recovery testing.
 
 
 ### Phase 5 — Throughput Benchmarking and Optimisation
@@ -379,7 +489,8 @@ Design principles:
 | 30-Nov-2026 | Version 2 benchmark persistence check | `BENCHMARK/V2`: 3,200 rows and 3,200 distinct trade IDs |
 | 01-Dec-2026 | Async database connection lifecycle test extended | 3 tests passed: initial connection, connection reuse and reconnection after closure
 | 01-Dec-2026 | PostgreSQL backend termination and automatic recovery tested | First insertion attempt failed; reconnection and retry succeeded
-| 01-Dec-2026 | Recovered batch data integrity verified	| Exactly one recovered record persisted
+| 01-Dec-2026 | Recovered batch data integrity verified | Exactly one recovered record persisted |
+| 01-Dec-2026 | BatchWriter retry resilience implemented and verified | Full V2 test suite: 9 passed; transient retry succeeds and exhausted retry retains the batch |
 
 ### Completed
 
@@ -396,7 +507,7 @@ Design principles:
 
 ### Milestone — Version 1 Synchronous Database Benchmark (Initial)
 
-**Date:** 30 November 2026  
+**Date:** 30 November 2026
 **Status:** Initial benchmark completed and database persistence verified.
 
 #### Benchmark environment
@@ -440,7 +551,7 @@ Design principles:
 
 ### Version 1 Synchronous Benchmark — Three-Run Baseline
 
-**Date:** 30 November 2026  
+**Date:** 30 November 2026
 **Status:** Completed; database persistence verified.
 
 #### Benchmark configuration
@@ -572,7 +683,7 @@ These results are specific to the current local environment and should not be in
 
 ### Pending
 
-- Complete the remaining Phase 4 resilience, recovery and data-integrity improvements.
+- Complete the remaining Phase 4 worker-lifecycle, graceful-shutdown and data-integrity improvements.
 - Continue Phase 5 bottleneck analysis and performance optimisation where justified by measurements.
 - Complete final documentation review, Git commit, push and release tagging.
 

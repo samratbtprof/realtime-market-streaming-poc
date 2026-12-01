@@ -1,6 +1,9 @@
 
 import asyncio
 import logging
+import psycopg
+
+from .retry_handler import RetryHandler
 
 # Configure logging for the batch writer.
 logger = logging.getLogger("batch_writer")
@@ -16,6 +19,7 @@ class BatchWriter:
     2. The configured flush interval expires.
     """
 
+
     def __init__(
         self,
         db_writer,
@@ -25,6 +29,17 @@ class BatchWriter:
     ):
         # Reuse the asynchronous database writer.
         self.db = db_writer
+
+        # Configure bounded retries for failed database operations.
+        self.retry_handler = RetryHandler(
+            max_attempts=5,
+            initial_delay=1.0,
+            max_delay=10.0,
+            retry_exceptions=(
+                psycopg.OperationalError,
+                psycopg.InterfaceError
+            )
+        )
 
         # Shared queue populated by the market data collector.
         self.trade_queue = trade_queue
@@ -36,11 +51,11 @@ class BatchWriter:
         self.flush_interval = flush_interval
 
         self.batch = []
-        
+
         # Signal used to request a graceful shutdown of the worker.
         self.stop_event = asyncio.Event()
-    
-    
+
+
     async def run(self):
         """
         Consume queued trades and write them in batches.
@@ -116,28 +131,43 @@ class BatchWriter:
         self.stop_event.set()
 
 
+    async def write_batch(self):
+        """
+        Execute the database insertion for the current batch.
+
+        This method contains only the database operation.
+        RetryHandler controls how many times it is executed.
+        """
+
+        return await self.db.insert_trades(self.batch)
+
 
     async def flush(self):
-        """Write the accumulated trades to the database."""
+        """Write the accumulated trades to the database with retry protection."""
 
         if not self.batch:
             return
 
-        # Keep a reference to the current batch.
-        current_batch = self.batch
-
         try:
-            processed = await self.db.insert_trades(current_batch)
+            # The retry handler should retry only the database operation,
+            # not the entire batch-processing loop. This ensures that a
+            # failed batch remains intact while the worker stays
+            # responsible for queue management.
+            processed = await self.retry_handler.execute(
+                self.write_batch
+            )
 
             logger.info(
                 "BATCH SAVED | Processed: %s",
                 processed
             )
 
-            # Clear the batch only after a successful insertion.
+            # Clear the batch only after successful database insertion.
             self.batch = []
 
         except Exception:
-            # Retain the batch so it can be retried.
-            logger.exception("Batch database insertion failed")
+            # Retain the batch if all retry attempts fail.
+            logger.exception(
+                "Batch database insertion failed after retry attempts"
+            )
             raise
