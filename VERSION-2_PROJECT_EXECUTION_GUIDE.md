@@ -4,7 +4,7 @@
 **Version:** 2.0  
 **Started:** 30 November 2026  
 **Git branch:** `version-2`  
-**Status:** Phase 3 completed and verified. Phase 5 benchmarking comparison completed; performance optimisation and Phase 4 resilience work remain pending.
+**Status:** Phase 3 completed and verified. Phase 4 resilience and recovery implementation in progress. Phase 5 benchmarking and V1/V2 comparison completed; further performance optimisation remains pending.
 
 ---
 
@@ -180,17 +180,150 @@ Improving insertion-result reporting is a potential follow-up enhancement.
 
 ### Phase 4 — Resilience, Recovery and Data Integrity
 
-**Status: Planned — resilience and recovery fault-testing remain to be implemented. Basic graceful shutdown and WebSocket reconnect behaviour have already been implemented and observed during Phase 3 integration testing.**
+**Planned — resilience and recovery fault-testing remain to be implemented. Basic graceful shutdown and WebSocket reconnect behaviour have already been implemented and observed during Phase 3 integration testing.**
+
+**Status: In Progress — database connection recovery after PostgreSQL backend termination has been implemented and verified. Further resilience, batch retry, graceful shutdown and fault-recovery testing remain. Basic graceful shutdown and WebSocket reconnect behaviour were already implemented and observed during Phase 3 integration testing.**
+
+Completed:
+- Implemented database connection recovery after database-side interruptions.
+- Tested interrupted database connections and verified successful recovery.
+- Verified data integrity following a recovered batch insertion.
 
 Remaining objectives:
-
-- Improve database connection recovery after database-side interruptions.
 - Handle transient database write failures without losing the pending batch.
 - Define and test retry/backoff behaviour for failed batch writes.
 - Improve duplicate-insertion reporting where useful.
-- Test interrupted database connections and recovery.
-- Verify data integrity during failures and recovery.
+- Test retry exhaustion when the database remains unavailable.
+- Improve batch writer resilience so the background worker survives temporary database failures.
+- Verify graceful shutdown when the database is temporarily unavailable.
 - Extend collector stability tests beyond the observed WebSocket reconnect scenario.
+
+
+### Step 1: Database Connection Recovery
+
+**Status: Implemented and verified**
+
+#### 1. Objective
+
+Improve the asynchronous database writer so that it can recover from a database connection failure without requiring the application to restart.
+
+Previously, the writer reused an existing connection and only established a new connection when the connection was missing or explicitly closed.
+
+This was insufficient when PostgreSQL terminated an existing backend unexpectedly.
+
+#### 2. Implementation
+
+File: `version_2/database/async_db_writer.py`
+
+Changes:
+
+- Added Python logging.
+- Improved the `connect()` method to establish a new connection when the existing connection is missing or closed.
+- Added connection-failure handling to `insert_trades()`.
+- Added a maximum of two insertion attempts:
+  - Attempt 1: Normal batch insertion.
+  - Attempt 2: Reconnect and retry after a connection-related failure.
+- Added handling for `psycopg.OperationalError` and `psycopg.InterfaceError`.
+- Discarded the unusable connection before retrying.
+- Preserved the original batch for the retry.
+- Propagated the exception if the retry also fails.
+
+The existing SQL duplicate-protection mechanism remains unchanged:
+
+`ON CONFLICT (time, symbol, trade_id) DO NOTHING`
+
+This protects against duplicate records when the same batch is submitted again.
+
+#### 3. Connection lifecycle test
+
+File: `version_2/database/test_async_connection.py`
+
+Command:
+
+```powershell
+.\.venv\Scripts\python.exe -m version_2.database.test_async_connection
+```
+
+Verified scenarios:
+
+1. Initial asynchronous connection.
+2. Reuse of an existing connection.
+3. Reconnection after explicitly closing the existing connection.
+
+Result: All three tests passed.
+
+#### 4. Database outage and recovery test
+
+File: `version_2/database/test_connection_recovery.py`
+
+Objective:
+
+Simulate an unexpected PostgreSQL backend termination while the Python application is still running.
+
+Test procedure:
+
+1. Establish the writer database connection.
+2. Retrieve the writer's PostgreSQL backend PID using `SELECT pg_backend_pid()`.
+3. Open a separate administrative database connection.
+4. Terminate the writer backend using `pg_terminate_backend()`.
+5. Attempt to insert a new trade using the writer.
+6. Verify that the connection failure is detected.
+7. Verify that a new database connection is established.
+8. Verify that the batch retry succeeds.
+9. Verify that exactly one record is persisted.
+
+Compilation command:
+
+```powershell
+.\.venv\Scripts\python.exe -m py_compile .\version_2\database\test_connection_recovery.py
+```
+
+Execution command:
+
+```powershell
+.\.venv\Scripts\python.exe -m version_2.database.test_connection_recovery
+```
+
+Actual test result — 1 December 2026:
+
+- Initial connection: Successful.
+- PostgreSQL backend PID: 1039.
+- Backend termination: Successful.
+- First insertion attempt: Failed as expected.
+- PostgreSQL exception: `psycopg.errors.AdminShutdown`.
+- Recovery connection: Successful.
+- Second insertion attempt: Successful.
+- Records submitted: 1.
+- Database integrity verification: Exactly one record persisted.
+
+Result: PASSED.
+
+#### 5. Technical observations and limitations
+
+- The current retry mechanism allows one retry after the initial attempt.
+- It handles `OperationalError` and `InterfaceError`; it does not retry arbitrary SQL or data errors.
+- The retry is performed using a fresh database connection.
+- On a detected connection failure, the existing connection reference is discarded. The next attempt establishes a new connection before retrying the batch.
+- The unique constraint and `ON CONFLICT DO NOTHING` provide duplicate protection.
+- This test verifies recovery from backend termination, not every possible network failure.
+- If both attempts fail, the exception propagates to the calling application.
+- The batch is retained by the caller if the insertion fails, but durable recovery across application crashes is not provided.
+
+#### 6. Phase 4 progress
+
+Completed and verified:
+- Connection reuse.
+- Reconnection after explicit connection closure.
+- Recovery after PostgreSQL backend termination.
+- Successful batch retry.
+- Duplicate-safe persistence of the recovered trade.
+
+Remaining:
+- Transient database failure handling.
+- Batch writer retry and worker survival.
+- Graceful shutdown during database unavailability.
+- Additional data-integrity and recovery tests.
+
 
 ### Phase 5 — Throughput Benchmarking and Optimisation
 
@@ -244,6 +377,9 @@ Design principles:
 | 30-Nov-2026 | Version 2 live collector integration | Kraken trades persisted to `telemetry`; reconnect and graceful shutdown observed |
 | 30-Nov-2026 | Version 2 three-run benchmark | 1,000 records per run; average 747.24 records/sec |
 | 30-Nov-2026 | Version 2 benchmark persistence check | `BENCHMARK/V2`: 3,200 rows and 3,200 distinct trade IDs |
+| 01-Dec-2026 | Async database connection lifecycle test extended | 3 tests passed: initial connection, connection reuse and reconnection after closure
+| 01-Dec-2026 | PostgreSQL backend termination and automatic recovery tested | First insertion attempt failed; reconnection and retry succeeded
+| 01-Dec-2026 | Recovered batch data integrity verified	| Exactly one recovered record persisted
 
 ### Completed
 
@@ -436,9 +572,9 @@ These results are specific to the current local environment and should not be in
 
 ### Pending
 
-- Implement and verify Phase 4 resilience, recovery, and data-integrity improvements.
+- Complete the remaining Phase 4 resilience, recovery and data-integrity improvements.
 - Continue Phase 5 bottleneck analysis and performance optimisation where justified by measurements.
-- Complete final documentation review, Git commit, push, and release tagging.
+- Complete final documentation review, Git commit, push and release tagging.
 
 ## 7. Implementation and Verification Log
 
